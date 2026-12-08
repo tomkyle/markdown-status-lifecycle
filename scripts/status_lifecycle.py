@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Safely manage an existing YAML frontmatter status in Markdown files.
 
-Commands: check, prepare, changed, ready, approve, done. Each command prints a
-JSON report to stdout. Exit code 0 covers success and skipped files, exit code
-2 covers errors reported on stderr; the file is never modified on error.
+Commands: check, reopen, ready, approve, done. Each command prints a JSON
+report to stdout. Exit code 0 covers success and skipped files, exit code 2
+covers errors reported on stderr; the file is never modified on error.
 Python standard library only. Does not set versions or make approval decisions.
 """
 
@@ -118,15 +118,6 @@ def version_tuple(v):
     return tuple(map(int, v.split('.')))
 
 
-def status_after_change(status, change_kind):
-    """Return the status after a change of the given kind.
-
-    A substantive change reopens ready, approved or done as draft; a formal
-    change never alters the status.
-    """
-    return 'draft' if change_kind == 'substantive' and status in ('ready', 'approved', 'done') else status
-
-
 def main(argv=None):
     """Run the command line interface and return the process exit code.
 
@@ -135,15 +126,13 @@ def main(argv=None):
     """
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
-    for cmd in ('check', 'prepare', 'changed', 'ready', 'approve', 'done'):
+    for cmd in ('check', 'reopen', 'ready', 'approve', 'done'):
         p = sub.add_parser(cmd)
         p.add_argument('file', type=Path)
         if cmd != 'check':
             p.add_argument('--dry-run', action='store_true')
             p.add_argument('--expect-status', choices=STATUSES)
-        if cmd in ('prepare', 'changed'):
-            p.add_argument('--change-kind', choices=('formal', 'substantive'), required=True)
-        if cmd == 'changed':
+        if cmd == 'reopen':
             p.add_argument('--previous-version')
         if cmd == 'ready':
             p.add_argument('--criteria-verified', action='store_true')
@@ -163,12 +152,11 @@ def main(argv=None):
         reason = 'No status change required'
         if a.command != 'check' and a.expect_status is not None and old != a.expect_status:
             raise StatusError(f'Status conflict: expected {a.expect_status}, found {old}')
-        if a.command == 'prepare':
-            new = status_after_change(old, a.change_kind)
-            reason = f'Change kind: {a.change_kind} (before editing)'
-        elif a.command == 'changed':
-            new = status_after_change(old, a.change_kind)
-            reason = f'Change kind: {a.change_kind} (after editing)'
+        if a.command == 'reopen':
+            if old == 'draft':
+                raise StatusError('reopen requires previous status ready, approved or done')
+            new = 'draft'
+            reason = 'Status reopened for renewed review'
             if a.previous_version is not None:
                 if VERSION.fullmatch(a.previous_version) is None:
                     raise StatusError('Invalid previous SemVer version')
@@ -179,24 +167,20 @@ def main(argv=None):
                 else:
                     reason += '; current version not comparable'
         elif a.command == 'ready':
-            if old in ('approved', 'done'):
-                raise StatusError(f'{old} must not be reset directly to ready')
             criteria_ok = a.criteria_verified and bool(a.evidence.strip())
             if not (criteria_ok or a.human_approved):
                 raise StatusError('ready requires verified criteria with evidence, or explicit human approval')
+            if criteria_ok and not a.human_approved and old != 'draft':
+                raise StatusError('ready via criteria verification requires previous status draft')
             new = 'ready'
             reason = ('External complete criteria verification confirmed' if criteria_ok
                       else 'External explicit human instruction confirmed')
         elif a.command == 'approve':
-            if old != 'ready':
-                raise StatusError('approved requires previous status ready')
             if not a.human_approved:
                 raise StatusError('approved requires explicit human approval')
             new = 'approved'
             reason = 'External explicit human approval confirmed'
         elif a.command == 'done':
-            if old not in ('ready', 'approved'):
-                raise StatusError('done requires previous status ready or approved')
             if not a.human_approved:
                 raise StatusError('done requires explicit human approval')
             new = 'done'
@@ -212,7 +196,7 @@ def main(argv=None):
             'would_change': would_change, 'dry_run': dry_run,
             'reason': reason,
         }
-        if a.command == 'changed':
+        if a.command == 'reopen':
             result['previous_version'] = a.previous_version
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0

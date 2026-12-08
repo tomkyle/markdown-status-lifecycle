@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import stat
 import sys
 import tempfile
 import unittest
@@ -116,10 +117,14 @@ class StatusLifecycleTests(unittest.TestCase):
         self.assertIn('version 0.3.1 -> 0.3.1', r['reason'])
         self.assertEqual(self.file.read_bytes(), content.replace(b'status: "approved"', b'status: "draft"'))
 
-    def test_reopen_older_previous_version_rejected(self):
+    def test_reopen_older_previous_version_is_warning_not_error(self):
         content = self.doc(version='0.3.1')
-        self.run_cli('reopen', str(self.file), '--previous-version', '0.4.0', ok=False)
-        self.assertEqual(self.file.read_bytes(), content)
+        r = self.run_cli('reopen', str(self.file), '--previous-version', '0.4.0')
+        self.assertEqual(r['new_status'], 'draft')
+        self.assertTrue(r['status_changed'])
+        self.assertTrue(r['version_regression'])
+        self.assertIn('version regression detected', r['reason'])
+        self.assertEqual(self.file.read_bytes(), content.replace(b'approved', b'draft'))
 
     def test_reopen_invalid_previous_version_rejected(self):
         content = self.doc()
@@ -325,6 +330,82 @@ class StatusLifecycleTests(unittest.TestCase):
         self.doc(status='draft')
         r = self.run_cli('ready', str(self.file), '--criteria-verified', '--evidence', 'Evidence', '--human-approved')
         self.assertEqual(r['reason'], 'External complete criteria verification confirmed')
+
+    def test_permission_bits_preserved(self):
+        for mode in (0o600, 0o755, 0o640):
+            with self.subTest(mode=oct(mode)):
+                content = self.doc(status='approved')
+                self.file.chmod(mode)
+                self.run_cli('reopen', str(self.file))
+                self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), mode)
+                self.assertEqual(self.file.read_bytes(), content.replace(b'approved', b'draft'))
+
+    def test_read_only_file_refused_without_touching(self):
+        content = self.doc(status='approved')
+        self.file.chmod(0o444)
+        err = self.run_cli('reopen', str(self.file), ok=False)
+        self.assertIn('read-only', err)
+        self.assertEqual(self.file.read_bytes(), content)
+
+    def test_check_on_read_only_file_still_works(self):
+        content = self.doc(status='approved')
+        self.file.chmod(0o444)
+        r = self.run_cli('check', str(self.file))
+        self.assertEqual(r['old_status'], 'approved')
+        self.assertEqual(self.file.read_bytes(), content)
+
+    def test_human_evidence_logged_in_report(self):
+        for command, status, old in (('ready', 'ready', 'draft'),
+                                     ('approve', 'approved', 'ready'),
+                                     ('done', 'done', 'approved')):
+            with self.subTest(command=command):
+                self.doc(status=old)
+                r = self.run_cli(command, str(self.file), '--human-approved',
+                                 '--evidence', 'Order: "set this to done"')
+                self.assertEqual(r['new_status'], status)
+                self.assertEqual(r['evidence'], 'Order: "set this to done"')
+
+    def test_human_approval_without_evidence_still_allowed(self):
+        self.doc(status='draft')
+        r = self.run_cli('done', str(self.file), '--human-approved')
+        self.assertEqual(r['new_status'], 'done')
+        self.assertNotIn('evidence', r)
+
+    def test_status_without_space_is_not_a_field(self):
+        content = b'---\nstatus:draft\n---\nbody\n'
+        self.doc(raw=content)
+        r = self.run_cli('check', str(self.file))
+        self.assertEqual(r['result'], 'skipped')
+        self.assertEqual(r['reason'], 'missing_status')
+        r = self.run_cli('reopen', str(self.file))
+        self.assertEqual(r['result'], 'skipped')
+        self.assertEqual(self.file.read_bytes(), content)
+
+    def test_hash_without_space_is_rejected_without_touching(self):
+        content = b'---\nstatus: draft#next\n---\nbody\n'
+        self.doc(raw=content)
+        self.run_cli('check', str(self.file), ok=False)
+        self.assertEqual(self.file.read_bytes(), content)
+
+    def test_missing_file_reports_not_found_not_utf8(self):
+        missing = self.file.with_name('does-not-exist.md')
+        err = self.run_cli('check', str(missing), ok=False)
+        self.assertIn('not found', err)
+        self.assertNotIn('UTF-8', err)
+
+    def test_block_scalars_and_empty_value_are_errors(self):
+        for raw in (b'---\nstatus: >\n  draft\n---\nB\n',
+                    b'---\nstatus:\n  current: draft\n---\nB\n',
+                    b'---\nstatus:\n---\nB\n'):
+            with self.subTest(raw=raw):
+                self.doc(raw=raw)
+                self.run_cli('check', str(self.file), ok=False)
+                self.assertEqual(self.file.read_bytes(), raw)
+
+    def test_reopen_equal_version_reports_no_regression(self):
+        self.doc(version='0.3.1')
+        r = self.run_cli('reopen', str(self.file), '--previous-version', '0.3.1')
+        self.assertFalse(r['version_regression'])
 
 
 if __name__ == '__main__':

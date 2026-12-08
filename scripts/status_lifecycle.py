@@ -3,8 +3,11 @@
 
 Commands: check, reopen, ready, approve, done. Each command prints a JSON
 report to stdout. Exit code 0 covers success and skipped files, exit code 2
-covers errors reported on stderr; the file is never modified on error.
-Python standard library only. Does not set versions or make approval decisions.
+covers errors reported on stderr; the file is never modified on error. A skipped
+result means the file was not changed. Permission bits are preserved, read-only
+files are refused, and an optional --evidence string is echoed back in the
+report. Python standard library only. Does not set versions or make approval
+decisions.
 """
 
 import argparse
@@ -12,12 +15,17 @@ import codecs
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
 VERSION = re.compile(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z')
-KEY = re.compile(r'^(?P<key>status|version)[ \t]*:')
-FIELD = re.compile(r'^(?P<prefix>(?:status|version)[ \t]*:[ \t]*)(?P<quote>[\'\"]?)(?P<value>[^\'\"#\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]*?)(?P=quote)(?P<suffix>[ \t]*(?:#.*)?)$')
+# A real YAML mapping key requires whitespace (or end of line) after the colon;
+# 'status:draft' is a plain scalar in YAML, not a mapping, so it is not a field.
+KEY = re.compile(r'^(?P<key>status|version)[ \t]*:(?=[ \t]|\Z)')
+# An inline comment must be preceded by whitespace; 'draft#next' is a single
+# scalar in YAML and therefore not an accepted simple scalar value.
+FIELD = re.compile(r'^(?P<prefix>(?:status|version)[ \t]*:[ \t]*)(?P<quote>[\'\"]?)(?P<value>[^\'\"#\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]*?)(?P=quote)(?P<suffix>(?:[ \t]+#.*|[ \t]*))$')
 STATUSES = ('draft', 'ready', 'approved', 'done')
 
 
@@ -54,6 +62,10 @@ def load(path):
     try:
         raw = path.read_bytes()
         s = raw.decode('utf-8-sig')
+    except FileNotFoundError as exc:
+        raise StatusError(f'File not found: {path}') from exc
+    except IsADirectoryError as exc:
+        raise StatusError(f'Not a file: {path}') from exc
     except (OSError, UnicodeError) as exc:
         raise StatusError(f'File is not readable as UTF-8: {exc}') from exc
     bom = raw.startswith(codecs.BOM_UTF8)
@@ -93,11 +105,18 @@ def write_status(doc, new_status):
     Prefix, quotes, inline comment and line ending of the status line are
     preserved, as is every other byte, including a leading UTF-8 BOM and lone
     carriage returns. The file is replaced atomically via a temporary file in
-    the same directory.
+    the same directory. A read-only file is never overwritten, and the original
+    permission bits are carried over to the replacement file.
     """
     index = doc['status_index']
     m = doc['status_match']
     old_line = doc['lines'][index]
+    try:
+        mode = stat.S_IMODE(os.stat(doc['path']).st_mode)
+    except OSError as exc:
+        raise StatusError(f'Cannot stat file: {exc}') from exc
+    if not mode & stat.S_IWUSR:
+        raise StatusError(f'File is read-only, refusing to overwrite: {doc["path"]}')
     eol = ('\r\n' if old_line.endswith('\r\n') else '\n' if old_line.endswith('\n')
            else '\r' if old_line.endswith('\r') else '')
     quote = m.group('quote')
@@ -107,7 +126,11 @@ def write_status(doc, new_status):
         payload = codecs.BOM_UTF8 + payload
     tmp = doc['path'].with_name(f'.{doc["path"].name}.{os.getpid()}.tmp')
     try:
-        tmp.write_bytes(payload)
+        with open(tmp, 'wb') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
         os.replace(tmp, doc['path'])
     finally:
         tmp.unlink(missing_ok=True)
@@ -136,8 +159,8 @@ def main(argv=None):
             p.add_argument('--previous-version')
         if cmd == 'ready':
             p.add_argument('--criteria-verified', action='store_true')
-            p.add_argument('--evidence', default='')
         if cmd in ('ready', 'approve', 'done'):
+            p.add_argument('--evidence', default='')
             p.add_argument('--human-approved', action='store_true')
     a = parser.parse_args(argv)
     try:
@@ -150,6 +173,7 @@ def main(argv=None):
         old = d['status']
         new = old
         reason = 'No status change required'
+        version_regression = False
         if a.command != 'check' and a.expect_status is not None and old != a.expect_status:
             raise StatusError(f'Status conflict: expected {a.expect_status}, found {old}')
         if a.command == 'reopen':
@@ -161,9 +185,11 @@ def main(argv=None):
                 if VERSION.fullmatch(a.previous_version) is None:
                     raise StatusError('Invalid previous SemVer version')
                 if d['version'] is not None and VERSION.fullmatch(d['version']) is not None:
-                    if version_tuple(d['version']) < version_tuple(a.previous_version):
-                        raise StatusError('Current version is lower than the previous version')
-                    reason += f'; version {a.previous_version} -> {d["version"]}'
+                    version_regression = version_tuple(d['version']) < version_tuple(a.previous_version)
+                    if version_regression:
+                        reason += f'; version regression detected ({a.previous_version} -> {d["version"]})'
+                    else:
+                        reason += f'; version {a.previous_version} -> {d["version"]}'
                 else:
                     reason += '; current version not comparable'
         elif a.command == 'ready':
@@ -198,6 +224,10 @@ def main(argv=None):
         }
         if a.command == 'reopen':
             result['previous_version'] = a.previous_version
+            result['version_regression'] = version_regression
+        evidence = getattr(a, 'evidence', '')
+        if evidence:
+            result['evidence'] = evidence
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
     except StatusError as exc:

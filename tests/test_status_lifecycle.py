@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import stat
 import sys
 import tempfile
@@ -353,6 +354,49 @@ class StatusLifecycleTests(unittest.TestCase):
         r = self.run_cli('check', str(self.file))
         self.assertEqual(r['old_status'], 'approved')
         self.assertEqual(self.file.read_bytes(), content)
+
+    @unittest.skipIf(not hasattr(os, 'symlink'), 'symlinks are not supported')
+    def test_symlink_refused_without_touching_link_or_target(self):
+        content = self.doc(status='approved')
+        link = self.file.with_name('link.md')
+        os.symlink(self.file.name, link)
+        self.addCleanup(link.unlink)
+        self.assertEqual(self.run_cli('check', str(link))['old_status'], 'approved')
+        err = self.run_cli('reopen', str(link), ok=False)
+        self.assertIn('symlink', err)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), self.file.name)
+        self.assertEqual(self.file.read_bytes(), content)
+
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0,
+                     'root bypasses directory permissions')
+    def test_unwritable_directory_reported_as_error_without_touching(self):
+        content = self.doc(status='approved')
+        self.file.parent.chmod(0o555)
+        self.addCleanup(self.file.parent.chmod, 0o755)
+        err = self.run_cli('reopen', str(self.file), ok=False)
+        self.assertIn('Cannot write file', err)
+        self.assertEqual(self.file.read_bytes(), content)
+        self.assertEqual([p.name for p in self.file.parent.iterdir()], [self.file.name])
+
+    def test_reopen_accepts_evidence(self):
+        self.doc(status='approved')
+        r = self.run_cli('reopen', str(self.file), '--expect-status', 'approved',
+                         '--evidence', 'Anlass: inhaltliche Änderung, Commit abc123')
+        self.assertEqual(r['new_status'], 'draft')
+        self.assertEqual(r['evidence'], 'Anlass: inhaltliche Änderung, Commit abc123')
+
+    def test_evidence_json_escaping_round_trips(self):
+        self.doc(status='approved')
+        evidence = 'Order: "set to done" – line 1\nline 2\t\x01 »Zitat«'
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = MODULE.main(['reopen', str(self.file), '--expect-status', 'approved',
+                                '--evidence', evidence])
+        self.assertEqual(code, 0)
+        raw = out.getvalue()
+        self.assertEqual(len(raw.splitlines()), 1)
+        self.assertEqual(json.loads(raw)['evidence'], evidence)
 
     def test_human_evidence_logged_in_report(self):
         for command, status, old in (('ready', 'ready', 'draft'),

@@ -12,19 +12,21 @@ An [agent skill](https://agentskills.io) that checks and manages an existing sta
 npx skills add tomkyle/markdown-status-lifecycle@v1.1.0
 ```
 
-Works with OpenCode, Claude Code, Codex, Cursor, and [75+ other agents](https://github.com/vercel-labs/skills/blob/main/docs/agents.md).
+Works with OpenCode, Claude Code, Codex, Cursor, and [75+ other agents](https://github.com/vercel-labs/skills/blob/main/docs/agents.md). Status changes use the bundled Python script and need Python 3 and shell access; only if the script cannot be run at all may the skill fall back to a manual, byte-preserving edit under the documented exception rules. Script errors (exit code 2) are never bypassed.
 
 
 ## Helper script
 
+Status changes must go through `scripts/status_lifecycle.py`. A `skipped` result is not an error and never triggers a fallback; neither does exit code 2 (read-only file, symlink, invalid status, expectation conflict, missing approval, or write error).
+
 ```bash
 python3 scripts/status_lifecycle.py check dokument.md
-python3 scripts/status_lifecycle.py reopen dokument.md --previous-version 0.3.1
-python3 scripts/status_lifecycle.py ready dokument.md --human-approved --evidence "Order: ..."
-python3 scripts/status_lifecycle.py done dokument.md --human-approved --dry-run
+python3 scripts/status_lifecycle.py reopen dokument.md --expect-status approved --previous-version 0.3.1 --evidence "Reason: ..."
+python3 scripts/status_lifecycle.py ready dokument.md --expect-status draft --human-approved --evidence "Order: ..."
+python3 scripts/status_lifecycle.py done dokument.md --expect-status approved --human-approved --dry-run
 ```
 
-`check` is read-only; `reopen` demotes `ready` / `approved` / `done` to `draft` (agent-initiated); `ready`, `approve`, and `done` require `--human-approved`, which on explicit order permits any previous status, including skipped steps and demotions. An optional `--evidence` string is echoed back as an `evidence` field in the report. Files without a `status` key or frontmatter are reported as `skipped` and never modified; a `skipped` result means the file was not changed. Permission bits are preserved and read-only files are refused.
+`check` is read-only; `reopen` demotes `ready` / `approved` / `done` to `draft` (agent-initiated); `ready`, `approve`, and `done` require `--human-approved`, which on explicit order permits any previous status, including skipped steps and demotions. All mutating commands accept `--expect-status` and `--evidence`; the skill protocol requires `--expect-status` on every mutation and `--evidence` for every human order. An `--evidence` string is echoed back as an `evidence` field in the report. Files without a `status` key or frontmatter are reported as `skipped` and never modified; a `skipped` result means the file was not changed. Permission bits are preserved; read-only files and symlinks are refused.
 
 ## Tests
 

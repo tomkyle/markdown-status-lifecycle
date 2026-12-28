@@ -5,9 +5,9 @@ Commands: check, reopen, ready, approve, done. Each command prints a JSON
 report to stdout. Exit code 0 covers success and skipped files, exit code 2
 covers errors reported on stderr; the file is never modified on error. A skipped
 result means the file was not changed. Permission bits are preserved, read-only
-files are refused, and an optional --evidence string is echoed back in the
-report. Python standard library only. Does not set versions or make approval
-decisions.
+files and symlinks are refused, and an optional --evidence string is echoed
+back in the report. Python standard library only. Does not set versions or make
+approval decisions.
 """
 
 import argparse
@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 VERSION = re.compile(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z')
@@ -105,35 +106,48 @@ def write_status(doc, new_status):
     Prefix, quotes, inline comment and line ending of the status line are
     preserved, as is every other byte, including a leading UTF-8 BOM and lone
     carriage returns. The file is replaced atomically via a temporary file in
-    the same directory. A read-only file is never overwritten, and the original
-    permission bits are carried over to the replacement file.
+    the same directory. A read-only file or symlink is never overwritten, and
+    the original permission bits are carried over to the replacement file.
     """
+    path = doc['path']
+    if path.is_symlink():
+        raise StatusError(f'Refusing to modify symlink: {path}')
     index = doc['status_index']
     m = doc['status_match']
     old_line = doc['lines'][index]
     try:
-        mode = stat.S_IMODE(os.stat(doc['path']).st_mode)
+        mode = stat.S_IMODE(os.stat(path).st_mode)
     except OSError as exc:
         raise StatusError(f'Cannot stat file: {exc}') from exc
     if not mode & stat.S_IWUSR:
-        raise StatusError(f'File is read-only, refusing to overwrite: {doc["path"]}')
+        raise StatusError(f'File is read-only, refusing to overwrite: {path}')
     eol = ('\r\n' if old_line.endswith('\r\n') else '\n' if old_line.endswith('\n')
            else '\r' if old_line.endswith('\r') else '')
     quote = m.group('quote')
-    doc['lines'][index] = f'{m.group("prefix")}{quote}{new_status}{quote}{m.group("suffix")}{eol}'
-    payload = ''.join(doc['lines']).encode('utf-8')
+    lines = list(doc['lines'])
+    lines[index] = f'{m.group("prefix")}{quote}{new_status}{quote}{m.group("suffix")}{eol}'
+    payload = ''.join(lines).encode('utf-8')
     if doc['bom']:
         payload = codecs.BOM_UTF8 + payload
-    tmp = doc['path'].with_name(f'.{doc["path"].name}.{os.getpid()}.tmp')
+    tmp = None
     try:
-        with open(tmp, 'wb') as handle:
+        fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, 'wb') as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp, mode)
-        os.replace(tmp, doc['path'])
+        os.replace(tmp, path)
+        tmp = None
+    except OSError as exc:
+        raise StatusError(f'Cannot write file: {exc}') from exc
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def version_tuple(v):
@@ -159,8 +173,9 @@ def main(argv=None):
             p.add_argument('--previous-version')
         if cmd == 'ready':
             p.add_argument('--criteria-verified', action='store_true')
-        if cmd in ('ready', 'approve', 'done'):
+        if cmd in ('reopen', 'ready', 'approve', 'done'):
             p.add_argument('--evidence', default='')
+        if cmd in ('ready', 'approve', 'done'):
             p.add_argument('--human-approved', action='store_true')
     a = parser.parse_args(argv)
     try:
